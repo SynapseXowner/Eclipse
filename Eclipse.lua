@@ -38,7 +38,7 @@ do
     end
 end
 do
-local SCRIPT_BUILD = "2026.12.13-179" -- changes with every update; a newer build replaces a running older one
+local SCRIPT_BUILD = "2026.12.13-187" -- changes with every update; a newer build replaces a running older one
 if genv.EclipseActive == true then
     if genv.EclipseBuild == SCRIPT_BUILD or type(genv.EclipseShutdown) ~= "function" then
         -- same version already running: executing again refreshes tags (and auras / moderation)
@@ -51,6 +51,17 @@ if genv.EclipseActive == true then
 end
 genv.EclipseActive = true
 genv.EclipseBuild = SCRIPT_BUILD
+-- every run has a number: loops left over from a replaced run read "not active" and end, even
+-- though the newer run has switched EclipseActive back on
+local shared_, mine = genv, (tonumber(genv.EclipseRun) or 0) + 1
+shared_.EclipseRun = mine
+genv = setmetatable({}, {
+    __index = function(_, key)
+        if key == "EclipseActive" and shared_.EclipseRun ~= mine then return false end
+        return shared_[key]
+    end,
+    __newindex = shared_,
+})
 end
 
 -- Timing report (`perf`): how long each start-up stage and first-time action took.
@@ -89,7 +100,7 @@ local SETTINGS = {
     -- Nametags: drawn up to renderDistance studs from the camera; the full tag
     -- (text, backdrop) only while it is within fullDistance of both your camera
     -- and your character, otherwise just the profile picture.
-    TagView = { renderDistance = 300, fullDistance = 30 },
+    TagView = { renderDistance = 300, fullDistance = 18 },
     -- Shared auras: who wears which aura (auras.json, same repository and
     -- branch as tags) and where aura textures are downloaded from.
     Auras = {
@@ -188,7 +199,9 @@ end
 local function parentGui(gui)
     if Theme and Theme.watchContrast then pcall(Theme.watchContrast, gui) end -- readable text on every GUI
     local candidates = {}
-    if gethui then
+    -- overhead tags are not drawn inside some executors' hidden container (Madium 2.0.0), so
+    -- billboards go straight to CoreGui
+    if gethui and not gui:IsA("BillboardGui") then
         local ok, g = pcall(gethui)
         if ok and g then table.insert(candidates, g) end
     end
@@ -1940,8 +1953,8 @@ function Tags.build(player, char)
     if not head then return end
     local okFont, font = pcall(function() return Enum.Font[def.font or "GothamBold"] end)
     if not okFont or not font then font = Enum.Font.GothamBold end
-    local size = math.clamp(tonumber(def.size) or 22, 8, 48)
-    local subSize = math.max(12, size - 8)
+    local size = math.floor(math.clamp(tonumber(def.size) or 22, 8, 48) * 0.65 + 0.5) -- overhead size
+    local subSize = math.max(9, size - 5)
     local color = tagColor(def.color)
     local bd, pf = def.backdrop, def.pfp
     local text, subText = tostring(def.text or ""), tostring(def.sub or "")
@@ -2140,6 +2153,7 @@ function Tags.step(t)
     if not Tags.viewAt or t - Tags.viewAt >= 0.1 or t < Tags.viewAt then
         Tags.viewAt = t
         Tags.stepView()
+        Tags.declutter()
     end
     Tags.stepRainbow(t)
     Tags.stepAnim(t)
@@ -2198,6 +2212,45 @@ function Tags.stepAnim(t)
                     end
                 end
             end
+        end
+    end
+end
+-- pure: boxes are { x, y, w, h } in pixels; how far up `box` must move to clear every placed one
+function Tags.clearance(box, placed)
+    local lift = 0
+    for _ = 1, #placed + 1 do
+        local hit
+        for _, o in ipairs(placed) do
+            if box.x < o.x + o.w and o.x < box.x + box.w and box.y - lift < o.y + o.h and o.y < box.y - lift + box.h then hit = o; break end
+        end
+        if not hit then return lift end
+        lift = box.y + box.h - hit.y + 2
+    end
+    return lift
+end
+function Tags.declutter()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local order = {}
+    for uid, v in pairs(Tags.view) do
+        if v.head.Parent and v.g.Parent and v.g.Enabled then
+            local world = v.head.Position + v.g.StudsOffset
+            local point, onScreen = cam:WorldToScreenPoint(world)
+            if onScreen then order[#order + 1] = { v = v, point = point, depth = uid == plr.UserId and 0 or point.Z } end
+        end
+    end
+    table.sort(order, function(a, b) return a.depth < b.depth end)
+    local placed = {}
+    for _, e in ipairs(order) do
+        local w, h = e.v.g.Size.X.Offset, e.v.g.Size.Y.Offset
+        local box = { x = e.point.X - w / 2, y = e.point.Y - h / 2, w = w, h = h }
+        local lift = Tags.clearance(box, placed)
+        if lift > h * 2.5 then
+            e.v.g.Enabled = false
+        else
+            e.v.g.SizeOffset = Vector2.new(0, h > 0 and lift / h or 0)
+            box.y -= lift
+            placed[#placed + 1] = box
         end
     end
 end
@@ -4389,8 +4442,8 @@ end
 
 isMobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
 
-local function guiRoot()
-    return notifGui.Parent or CoreGui
+local function guiRoot() -- CoreGui: labels inside the hidden container are never drawn
+    return CoreGui
 end
 
 local function disconnect(c)
@@ -4620,7 +4673,7 @@ local function espLabel(e, p, adornee)
     if e.bb then e.bb.Adornee = adornee; return end
     local bb = make("BillboardGui", {
         Name = "EclipseESP_" .. p.UserId, AlwaysOnTop = true, LightInfluence = 0,
-        Size = UDim2.fromOffset(280, 50), StudsOffsetWorldSpace = Vector3.new(0, 4.2, 0), Adornee = adornee,
+        Size = UDim2.fromOffset(280, 50), StudsOffsetWorldSpace = Vector3.new(0, Tags.gui[p.UserId] and 6.5 or 4.2, 0), Adornee = adornee,
     }, guiRoot())
     local pill = make("Frame", {
         Name = "Pill", AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -2),
@@ -7581,6 +7634,9 @@ local function uiWindow(screenGui, key, title, size, pos)
     UIAPI.panels[key] = f
     f:GetPropertyChangedSignal("Visible"):Connect(function()
         if not f.Visible then x.TextColor3 = PAL.DIM; return end
+        for _, other in pairs(UIAPI.panels) do -- one window at a time: they never cover each other
+            if other ~= f and other.Visible and other:GetAttribute("EclipseWindow") then other.Visible = false end
+        end
         UIAPI.focusWindow(f) -- a window you open comes to the front
         if UIAPI.Mobile and UIAPI.Mobile.on and UIAPI.Mobile.on() then return end -- the mobile clamp places it
         local want = f.Position
@@ -14842,7 +14898,7 @@ end)()
     local function getRootPart(char)
         return char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso") or char:FindFirstChild("UpperTorso"))
     end
-    local function guiRoot() return notifGui.Parent or CoreGui end
+    local function guiRoot() return CoreGui end
 
     -- running features: key -> list of connections (or { Disconnect = fn })
     local function drop(key)
@@ -28864,6 +28920,82 @@ cmdDocs.styles = "styles - List every UI style (apply one with: uistyle <name>)"
         return id, shown
     end
 
+    -- rigs the file leaves unnamed (or calls "s", "R6", "uh"...). The three in NAMED are taken from the file's
+    -- own sign, description or README; the MARKED ones are titles made up from a part name inside the rig.
+    local NAMED = { s = "Dark Oracle", Noob = "Chromantic: Remedy", R6 = "Sandevistan Of Santo" }
+    local MARKED = {
+        { "Outtake", "Sonar Star" }, { "petal1", "Sakura" }, { "WaterDrops", "Rainfall" }, { "clockdistortion", "Clockwork" },
+        { "Galaxy3", "Galaxy" }, { "ZEnergy", "Z Energy" }, { "Magic Circle", "Magic Circle" }, { "blade4", "Whirl Blade" },
+        { "raiment1", "Raiment" }, { "Five", "Five Stars" }, { "CLOUD", "Cloud Hand" }, { "DarkAura", "Dark Aura" },
+        { "Orb Particles", "Orbs" }, { "DarkEmmission", "Dark Slashes" }, { "Fire Flames", "Fireworks" },
+        { "FlameFrontal", "Frontal Flame" }, { "AwakeningD", "Awakening" }, { "beem", "Beam" }, { "Dots", "Star Burst" },
+    }
+    local function title(rig)
+        if NAMED[rig.Name] then return NAMED[rig.Name] end
+        local id = L.clean(rig.Name)
+        if #id > 2 and id ~= "model" and id ~= "dummy" then return rig.Name end
+        for _, m in ipairs(MARKED) do
+            if rig:FindFirstChild(m[1], true) then return m[2] end
+        end
+        return ""
+    end
+
+    -- pure: "1/250,000,000" / "1 In 3,400,000" / "1 in 20B" -> number
+    function L.odds(text)
+        local digits, unit = tostring(text):gsub(",", ""):lower():match("1%s*[/i]n?%s*([%d%.]+)%s*([kmb]?)")
+        local n = tonumber(digits)
+        if not n then return nil end
+        return n * (({ k = 1e3, m = 1e6, b = 1e9 })[unit] or 1)
+    end
+
+    -- what the rig's own scripts did, read from their source (never run): timed bursts and spinning
+    local function behaviour(rig, spins)
+        for _, s in ipairs(rig:GetDescendants()) do
+            if s:IsA("LuaSourceContainer") then
+                local ok, src = pcall(function() return s.Source end)
+                local host = s.Parent
+                if ok and type(src) == "string" and host then
+                    local loop = src:match("while true do(.*)") or ""
+                    local every = 0
+                    for seconds in loop:gmatch("wait%(([%d%.]+)%)") do every = every + tonumber(seconds) end
+                    local count = tonumber(src:match("emitter:Emit%((%d+)%)"))
+                    if host:IsA("ParticleEmitter") and count and every > 0 then
+                        host:SetAttribute("EclipseBurst", count)
+                        host:SetAttribute("EclipseEvery", every)
+                    end
+                    for attachment, name, n in src:gmatch("script%.Parent%.([%w_]+)%.([%w_]+):Emit%((%d+)%)") do
+                        local holder = host:FindFirstChild(attachment)
+                        local emitter = holder and holder:FindFirstChild(name)
+                        if emitter and every > 0 then
+                            emitter:SetAttribute("EclipseBurst", (emitter:GetAttribute("EclipseBurst") or 0) + tonumber(n))
+                            emitter:SetAttribute("EclipseEvery", every)
+                        end
+                    end
+                    for attachment, name in src:gmatch("script%.Parent%.([%w_]+)%.([%w_]+)%.Enabled%s*=%s*true") do
+                        local holder = host:FindFirstChild(attachment)
+                        local emitter = holder and holder:FindFirstChild(name)
+                        if emitter then emitter.Enabled = true end
+                    end
+                    -- "Angles(0, -.05, 0)" once a frame -> radians per second
+                    local step = tonumber(src:match("Angles%w*%(%s*%.0%s*,%s*(-?[%d%.]+)")) or tonumber(src:match("CFrame%.Angles%(0, (-?[%d%.]+), 0%)"))
+                        or tonumber(src:match("local speed = ([%d%.]+)"))
+                    if step then
+                        if host:IsA("BasePart") then
+                            spins[host] = { speed = step * 60, pivot = host }
+                        elseif host:IsA("Model") then
+                            local pivot = host.PrimaryPart or host:FindFirstChild("Part")
+                            if pivot then
+                                for _, part in ipairs(host:GetDescendants()) do
+                                    if part:IsA("BasePart") then spins[part] = { speed = step * 30, pivot = pivot } end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
     local function prepare(rig)
         local body = {}
         for _, c in ipairs(rig:GetChildren()) do
@@ -28871,17 +29003,39 @@ cmdDocs.styles = "styles - List every UI style (apply one with: uistyle <name>)"
         end
         local anchor = body.Torso or body.UpperTorso or body.HumanoidRootPart or rig:FindFirstChildWhichIsA("BasePart", true)
         if not anchor then return nil end
-        -- remember where every part sits relative to its limb, and whether a script used to spin it
+        local spins = {}
+        behaviour(rig, spins)
+        -- which limb each part belongs to: inside it in the tree, else joined to it, else the torso
+        local limbOf, queue, links = {}, {}, {}
         for _, p in ipairs(rig:GetDescendants()) do
             if p:IsA("BasePart") then
                 local limb = p
                 while limb ~= rig and not (limb.Parent == rig and BODY[limb.Name]) do limb = limb.Parent end
-                if limb == rig then limb = anchor end
+                if limb ~= rig then limbOf[p] = limb; queue[#queue + 1] = p end
+            elseif p:IsA("JointInstance") or p:IsA("WeldConstraint") then
+                local a, b = p.Part0, p.Part1
+                if a and b then
+                    links[a] = links[a] or {}; table.insert(links[a], b)
+                    links[b] = links[b] or {}; table.insert(links[b], a)
+                end
+            end
+        end
+        local head = 1
+        while queue[head] do
+            local p = queue[head]; head += 1
+            for _, q in ipairs(links[p] or {}) do
+                if not limbOf[q] and q:IsDescendantOf(rig) then limbOf[q] = limbOf[p]; queue[#queue + 1] = q end
+            end
+        end
+        for _, p in ipairs(rig:GetDescendants()) do
+            if p:IsA("BasePart") then
+                local limb = limbOf[p] or anchor
                 p:SetAttribute("EclipseOn", BODY[limb.Name] and limb.Name or "Torso")
                 p:SetAttribute("EclipseOffset", limb.CFrame:ToObjectSpace(p.CFrame))
-                for _, s in ipairs(p:GetChildren()) do
-                    local n = s:IsA("LuaSourceContainer") and s.Name:lower() or ""
-                    if n:find("spin") or n:find("rotate") then p:SetAttribute("EclipseSpin", true) end
+                local spin = spins[p]
+                if spin then
+                    p:SetAttribute("EclipseSpin", spin.speed)
+                    p:SetAttribute("EclipsePivot", limb.CFrame:ToObjectSpace(spin.pivot.CFrame))
                 end
             end
         end
@@ -28905,11 +29059,10 @@ cmdDocs.styles = "styles - List every UI style (apply one with: uistyle <name>)"
         end
         return rig
     end
-
     local function wearTemplate(template, c)
         local copy = template:Clone()
         copy.Name = "EclipseModelAura"
-        local spins = {}
+        local spins, bursts = {}, {}
         for _, p in ipairs(copy:GetDescendants()) do
             if p:IsA("BasePart") then
                 local limbName = p:GetAttribute("EclipseOn")
@@ -28924,15 +29077,26 @@ cmdDocs.styles = "styles - List every UI style (apply one with: uistyle <name>)"
                 local weld = Instance.new("Weld")
                 weld.Part0, weld.Part1, weld.C0 = target, p, offset
                 weld.Parent = p
-                if p:GetAttribute("EclipseSpin") then spins[#spins + 1] = { weld, offset } end
+                local speed = p:GetAttribute("EclipseSpin")
+                if speed then
+                    local pivot = p:GetAttribute("EclipsePivot") or offset
+                    spins[#spins + 1] = { weld, pivot, pivot:ToObjectSpace(offset), speed }
+                end
+            elseif p:IsA("BillboardGui") then
+                p.Enabled = false -- the file's floating labels would cover the name tag
+            elseif p:IsA("ParticleEmitter") and p:GetAttribute("EclipseBurst") then
+                bursts[#bursts + 1] = { p, p:GetAttribute("EclipseBurst"), p:GetAttribute("EclipseEvery"), os.clock() + 0.2 }
             end
         end
         copy.Parent = Aura.getFolder()
-        return { objs = { copy }, step = #spins > 0 and function(t)
-            for _, s in ipairs(spins) do s[1].C0 = s[2] * CFrame.Angles(0, (t * 2) % (math.pi * 2), 0) end
+        return { objs = { copy }, step = (#spins > 0 or #bursts > 0) and function()
+            local now = os.clock()
+            for _, s in ipairs(spins) do s[1].C0 = s[2] * CFrame.Angles(0, (now * s[4]) % (math.pi * 2), 0) * s[3] end
+            for _, b in ipairs(bursts) do
+                if now >= b[4] then b[1]:Emit(b[2]); b[4] = now + b[3] end
+            end
         end or nil }
     end
-
     -- auras another player was already given before these were registered
     local function applyShared(names)
         for uid, set in pairs(AuraSync.shared) do
@@ -28961,67 +29125,6 @@ cmdDocs.styles = "styles - List every UI style (apply one with: uistyle <name>)"
             names[id] = true
         end
         task.defer(applyShared, names)
-    end
-
-    local function mainColor(template)
-        for _, d in ipairs(template:GetDescendants()) do
-            if d:IsA("ParticleEmitter") or d:IsA("Beam") then
-                local c = d.Color.Keypoints[1].Value
-                local h, s, v = c:ToHSV()
-                if s > 0.2 and v > 0.3 then return c end
-            end
-        end
-        return nil
-    end
-    -- pure: aura number -> overlay layers. 12 motion families x their parameters.
-    function L.motion(n, name, template)
-        local colour = mainColor(template) or Color3.fromHSV((n * 0.618) % 1, 0.7, 1)
-        local h, s, v = colour:ToHSV()
-        local second = Color3.fromHSV((h + 0.12) % 1, s * 0.7, v)
-        local k = math.floor((n - 1) / 12)          -- which round through the families
-        local dir = k % 2 == 0 and 1 or -1
-        local c, r = 3 + k % 5, 2.6 + (k % 4) * 0.6
-        local families = {
-            { { "orbit", n = c, r = r, y = 0, speed = 1.4 * dir, size = 0.35, shape = "ball" } },
-            { { "ring", r = r, y = -2, n = 16 + k * 2, speed = 1.8 * dir, tilt = 0.12 * (k % 3), shape = "bar" } },
-            { { "rain", n = 14 + k * 3, r = r, h = 8, fall = -(3 + k % 4), size = 0.16, shape = "cube" } },
-            { { "halo", r = 1 + (k % 4) * 0.3, y = 2.6 + (k % 3) * 0.3 }, { "orbit", n = 2 + k % 3, r = 1.6, y = 2.8, speed = 2.2 * dir, size = 0.2, shape = "cube" } },
-            { { "rune", r = r + 0.8, n = 3 + k % 8, speed = 0.8 * dir } },
-            { { "spikes", n = 6 + k % 9, r = r + 0.5, h = 1.5 + (k % 4) * 0.5 } },
-            { { "ring", r = r, y = 0, n = 18, speed = 2.4 * dir, tilt = 0.8, shape = "ball" }, { "ring", r = r, y = 0, n = 18, speed = -2.4 * dir, tilt = -0.8, shape = "ball" } },
-            { { "rain", n = 16 + k * 2, r = r + 0.5, h = 9, fall = 4 + k % 5, size = 0.14, shape = "bar" } },
-            { { "bolts", n = 2 + k % 4, r = 2 + (k % 3) * 0.4, h = 6 + k % 3 } },
-            { { "orbit", n = c + 3, r = r - 0.6, y = -1.8, speed = 3 * dir, size = 0.2, shape = "cube" }, { "orbit", n = c, r = r, y = 1.8, speed = -2 * dir, size = 0.3, shape = "ball" } },
-            { { "wings", span = 3.2 + (k % 4) * 0.6, n = 4 + k % 4, flap = 1.2 + (k % 3) * 0.6 } },
-            { { "curtain", r = r + 1, n = 14 + k * 2, h = 3 + k % 4 } },
-        }
-        return { name, 1, colour, second, families[(n - 1) % 12 + 1], quiet = true, pulse = 1.2 + (n % 7) * 0.35, bob = (n % 5) * 0.06 }
-    end
-    -- adds the overlay, and keeps the model itself moving: emitters breathe, beams flow, loose parts float
-    function L.animate(built, spec, c)
-        local model = built.objs[1]
-        local folder, overlay = UIAPI.Rarity.spawn(spec, function() return c.hrp end, Aura.getFolder())
-        local emitters, floats = {}, {}
-        for _, d in ipairs(model:GetDescendants()) do
-            if d:IsA("ParticleEmitter") then emitters[#emitters + 1] = { d, d.Rate }
-            elseif d:IsA("Beam") then
-                if d.TextureSpeed == 0 then d.TextureSpeed = 0.6 end
-            elseif d:IsA("Weld") and d.Part1.Transparency < 1 and not d.Part1:GetAttribute("EclipseSpin") then
-                floats[#floats + 1] = { d, d.C0 }
-            end
-        end
-        local spinStep = built.step
-        built.objs[2] = folder
-        built.step = function(t)
-            if spinStep then spinStep(t) end
-            overlay()
-            local beat = 1 + 0.45 * math.sin(t * spec.pulse * math.pi)
-            for _, e in ipairs(emitters) do e[1].Rate = e[2] * beat end
-            for i, w in ipairs(floats) do
-                w[1].C0 = CFrame.new(0, math.sin(t * spec.pulse + i) * spec.bob, 0) * w[2]
-            end
-        end
-        return built
     end
 
     local function findFile()
@@ -29074,25 +29177,26 @@ cmdDocs.styles = "styles - List every UI style (apply one with: uistyle <name>)"
             local print_ = signature(rig)
             if seen[print_] then return end
             seen[print_] = true
+            local label = title(rig) -- before prepare: it reads parts and names that are dropped there
             local okRig, template = pcall(prepare, rig)
             if not okRig or not template then skipped += 1; return end
-            local id, shown = L.clean(rig.Name)
-            if id == "" or id == "model" or id == "dummy" or #id < 2 then
+            local id, shown = L.clean(label)
+            if id == "" then
                 unnamed += 1
-                id, shown = "classic_" .. unnamed, "Classic " .. unnamed
+                id, shown = "unnamed_" .. unnamed, "Unnamed " .. unnamed
             end
             local base, n = id, 1
             while Aura.defs[id] do n += 1; id = base .. "_" .. n end
             if n > 1 then shown = shown .. " " .. n end
-            local spec = L.motion(#L.models + 1, shown, template)
-            Aura.register(id, "From AURAS: " .. shown, function(c) return L.animate(wearTemplate(template, c), spec, c) end, { ownColors = true })
-            local score = 0
+            Aura.register(id, "From AURAS: " .. shown, function(c) return wearTemplate(template, c) end, { ownColors = true })
+            local score, odds = 0, nil
             for _, d in ipairs(template:GetDescendants()) do
                 if d:IsA("ParticleEmitter") or d:IsA("Beam") or d:IsA("Trail") then score += 1
                 elseif d:IsA("PointLight") or d:IsA("BillboardGui") then score += 3
-                elseif d:IsA("BasePart") then score += 0.25 end
+                elseif d:IsA("BasePart") then score += 0.25
+                elseif d:IsA("TextLabel") then odds = odds or L.odds(d.Text) end
             end
-            L.models[#L.models + 1] = { id = id, name = shown, score = score }
+            L.models[#L.models + 1] = { id = id, name = shown, score = score, odds = odds }
             names[id] = true
         end
         local function isRig(m)
@@ -29306,8 +29410,9 @@ cmdDocs.credits = "credits - Who made Eclipse, with links"
 
     local gui = make("ScreenGui", { Name = "EclipsePlayers", ResetOnSpawn = false, DisplayOrder = 40, ZIndexBehavior = Enum.ZIndexBehavior.Sibling },
         (gethui and gethui()) or plr:FindFirstChildOfClass("PlayerGui"))
-    local f = make("Frame", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 0, 8), Size = UDim2.fromOffset(280, 300),
+    local f = make("Frame", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 0, 84), Size = UDim2.fromOffset(280, 300),
         BackgroundColor3 = PAL.PANEL, BackgroundTransparency = 0.08, BorderSizePixel = 0 }, gui)
+    PL.frame = f
     corner(f, 16)
     local rim = make("UIStroke", { Color = Color3.new(1, 1, 1), Thickness = 1.5, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, f)
     local rimG = make("UIGradient", { Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, PAL.ACCENT),
@@ -29362,9 +29467,18 @@ cmdDocs.credits = "credits - Who made Eclipse, with links"
         make("UIGridLayout", { CellSize = UDim2.fromOffset(60, 28), CellPadding = UDim2.fromOffset(5, 5), SortOrder = Enum.SortOrder.LayoutOrder }, holder)
         local list_ = {
             { "Goto", function() run("tp " .. p.Name) end },
-            { "Watch", function() run("spectate " .. p.Name) end },
-            { "Mute", function() H.mute({ p.Name }) end },
-            { "Hide", function() H.hide({ p.Name }) end },
+            { UIAPI.watching == p and "Stop" or "Watch", function()
+                if UIAPI.watching == p then H.unspectate() else H.spectate({ p.Name }) end
+                PL.refresh(true)
+            end },
+            { Mute.players[p.UserId] and "Unmute" or "Mute", function()
+                if Mute.players[p.UserId] then H.unmute({ p.Name }) else H.mute({ p.Name }) end
+                PL.refresh(true)
+            end },
+            { Hide.map[p.UserId] and "Unhide" or "Hide", function()
+                if Hide.map[p.UserId] then H.unhide({ p.Name }) else H.hide({ p.Name }) end
+                PL.refresh(true)
+            end },
             { "Profile", function() pcall(function() game:GetService("GuiService"):InspectPlayerFromUserId(p.UserId) end) end },
         }
         if canEditTags() then
@@ -29442,7 +29556,7 @@ cmdDocs.credits = "credits - Who made Eclipse, with links"
         end
         head.Text = "PLAYERS  " .. #players .. "/" .. Players.MaxPlayers
         local cam = workspace.CurrentCamera
-        local max = cam and cam.ViewportSize.Y * 0.6 or 480
+        local max = cam and cam.ViewportSize.Y * 0.5 or 480
         f.Size = UDim2.fromOffset(280, math.min(height + 48, max))
     end
 
@@ -29486,6 +29600,115 @@ if not table.find(cmds, "players") then table.insert(cmds, "players") end
 cmdDocs.players = "players - Show or hide the Eclipse player list (also the Tab key)"
 
 ------------------------------------------------------------------------
+-- WATCH: replaces the engine's spectate, whose helper functions are never defined
+------------------------------------------------------------------------
+;(function()
+    local keep, left
+    local function stop()
+        if keep then keep:Disconnect(); keep = nil end
+        if left then left:Disconnect(); left = nil end
+        UIAPI.watching = nil
+        local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+        if hum then workspace.CurrentCamera.CameraSubject = hum end
+    end
+    function H.spectate(a)
+        local target
+        for _, p in ipairs(a[1] and resolveTargets(a[1]) or {}) do
+            if p ~= plr then target = p; break end
+        end
+        if not target then note("Watch", a[1] and ("No player matches " .. a[1]) or "Usage: spectate [name]", RED); return end
+        stop()
+        UIAPI.watching = target
+        keep = RunService.RenderStepped:Connect(function()
+            local hum = target.Character and target.Character:FindFirstChildOfClass("Humanoid")
+            local cam = workspace.CurrentCamera
+            if hum and cam and cam.CameraSubject ~= hum then cam.CameraSubject = hum end
+        end)
+        left = Players.PlayerRemoving:Connect(function(p) if p == target then stop() end end)
+        note("Watch", "Watching " .. target.DisplayName, LIGHT)
+    end
+    function H.unspectate()
+        stop()
+        note("Watch", "Watching yourself", LIGHT)
+    end
+    table.insert(cleanups, stop)
+end)()
+
+------------------------------------------------------------------------
+-- NOTHING ON TOP OF NOTHING: screen panels step aside while something else needs their space
+------------------------------------------------------------------------
+;(function()
+    pcall(function() -- chat bubbles go above the name tags instead of through them
+        local bubbles = game:GetService("TextChatService").BubbleChatConfiguration
+        local was = bubbles.VerticalStudsOffset
+        bubbles.VerticalStudsOffset = was + 2.5
+        table.insert(cleanups, function() bubbles.VerticalStudsOffset = was end)
+    end)
+    local hidden = setmetatable({}, { __mode = "k" })
+    local function rect(g)
+        local p, s = g.AbsolutePosition, g.AbsoluteSize
+        return { x = p.X, y = p.Y, w = s.X, h = s.Y }
+    end
+    local function overlaps(a, b)
+        return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+    end
+    local function step()
+        local main = UIAPI.bar and UIAPI.bar:FindFirstAncestorOfClass("ScreenGui")
+        if not main then return end
+        local window
+        for _, w in pairs(UIAPI.panels) do
+            if w.Visible and w:GetAttribute("EclipseWindow") then window = w end
+        end
+        local blockers = {}
+        if window then blockers[1] = rect(window) end
+        local profile = main:FindFirstChild("EclipseProfile")
+        local cam = workspace.CurrentCamera
+        local panels = { UIAPI.bar, main:FindFirstChild("EclipseDock"), main:FindFirstChild("EclipseStatus"),
+            UIAPI.PlayerList and UIAPI.PlayerList.frame }
+        local flyout = profile and cam and profile.AbsolutePosition.X < cam.ViewportSize.X and rect(profile)
+        for _, panel in pairs(panels) do
+            local mine, covered = rect(panel), false
+            for _, b in ipairs(blockers) do covered = covered or overlaps(mine, b) end
+            if flyout and panel == (UIAPI.PlayerList and UIAPI.PlayerList.frame) then covered = covered or overlaps(mine, flyout) end
+            if covered and panel.Visible then
+                hidden[panel] = true
+                panel.Visible = false
+            elseif not covered and hidden[panel] then
+                hidden[panel] = nil
+                panel.Visible = not (panel == UIAPI.bar and Cfg.barHidden)
+            end
+        end
+    end
+    -- the top left of the screen belongs to the chat: a window opened there moves aside
+    local function clearChat(w)
+        task.delay(0.3, function()
+            if not w.Visible then return end
+            local cam = workspace.CurrentCamera
+            if not cam then return end
+            local r = rect(w)
+            if r.x < 440 and r.y < 330 and 446 + r.w < cam.ViewportSize.X then
+                w.Position = w.Position + UDim2.fromOffset(446 - r.x, 0)
+            end
+        end)
+    end
+    local watched = setmetatable({}, { __mode = "k" })
+    task.spawn(function()
+        task.wait(2)
+        while genv.EclipseActive == true do
+            for _, w in pairs(UIAPI.panels) do
+                if not watched[w] and w:GetAttribute("EclipseWindow") then
+                    watched[w] = true
+                    w:GetPropertyChangedSignal("Visible"):Connect(function() if w.Visible then clearChat(w) end end)
+                    if w.Visible then clearChat(w) end
+                end
+            end
+            pcall(step)
+            task.wait(0.1)
+        end
+    end)
+end)()
+
+------------------------------------------------------------------------
 -- ALWAYS ON: the tag and your auras stay on the body you see, through reanimation, ragdoll
 -- games, death and respawn.
 ------------------------------------------------------------------------
@@ -29495,7 +29718,17 @@ cmdDocs.players = "players - Show or hide the Eclipse player list (also the Tab 
         return nil
     end
     local tried = setmetatable({}, { __mode = "k" })
+    local names = setmetatable({}, { __mode = "k" }) -- humanoid -> how the game showed its name
+    table.insert(cleanups, function()
+        for hum, kind in pairs(names) do pcall(function() hum.DisplayDistanceType = kind end) end
+    end)
     local function keep()
+        -- one tag per player: any other tag billboard is a leftover and would sit on the real one
+        local mineNow = {}
+        for _, g in pairs(Tags.gui) do mineNow[g] = true end
+        for _, g in ipairs(game:GetService("CoreGui"):GetChildren()) do
+            if g.Name == "EclipseTag" and not mineNow[g] then g:Destroy() end
+        end
         -- the aura you chose is put back whenever it is missing (reload, respawn)
         local mine = Cfg.myAura
         if mine and Aura.defs[mine] and not (Aura.state[plr.UserId] and Aura.state[plr.UserId][mine]) then
@@ -29508,6 +29741,16 @@ cmdDocs.players = "players - Show or hide the Eclipse player list (also the Tab 
                 if Tags.defFor(p) then
                     local g = Tags.gui[p.UserId]
                     if not g or not g.Parent or g.Adornee ~= head then pcall(Tags.build, p, char) end
+                end
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                local tag = Tags.gui[p.UserId]
+                if hum then
+                    if tag and not Cfg.tagsHidden then
+                        if not names[hum] then names[hum] = hum.DisplayDistanceType end
+                        hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+                    elseif names[hum] then
+                        hum.DisplayDistanceType = names[hum]; names[hum] = nil
+                    end
                 end
                 local root = char:FindFirstChild("HumanoidRootPart")
                 local st = root and Aura.state[p.UserId]
@@ -29556,15 +29799,17 @@ end)()
     function G.pool()
         if G.list and G.count == #L.models then return G.list end
         local list = {}
-        for i, m in ipairs(L.models) do list[i] = { id = m.id, name = m.name, score = m.score or 0 } end
-        table.sort(list, function(a, b) if a.score ~= b.score then return a.score < b.score end return a.id < b.id end)
-        local n = #list
-        for i, e in ipairs(list) do
-            local raw = 2 * (100000000 / 2) ^ (n > 1 and (i - 1) / (n - 1) or 0)
+        for i, m in ipairs(L.models) do list[i] = { id = m.id, name = m.name, score = m.score or 0, rarity = m.odds } end
+        local ranked = {}
+        for _, e in ipairs(list) do if not e.rarity then ranked[#ranked + 1] = e end end
+        table.sort(ranked, function(a, b) if a.score ~= b.score then return a.score < b.score end return a.id < b.id end)
+        for i, e in ipairs(ranked) do
+            local raw = 2 * (1000000 / 2) ^ (#ranked > 1 and (i - 1) / (#ranked - 1) or 0)
             local step = 10 ^ math.max(0, math.floor(math.log10(raw)) - 1)
             e.rarity = math.floor(raw / step + 0.5) * step
         end
-        G.list, G.count = list, n
+        table.sort(list, function(a, b) if a.rarity ~= b.rarity then return a.rarity < b.rarity end return a.id < b.id end)
+        local n = #list        G.list, G.count = list, n
         return list
     end
     function G.data()
