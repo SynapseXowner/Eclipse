@@ -38,7 +38,7 @@ do
     end
 end
 do
-local SCRIPT_BUILD = "2026.12.13-187" -- changes with every update; a newer build replaces a running older one
+local SCRIPT_BUILD = "2026.12.13-188" -- changes with every update; a newer build replaces a running older one
 if genv.EclipseActive == true then
     if genv.EclipseBuild == SCRIPT_BUILD or type(genv.EclipseShutdown) ~= "function" then
         -- same version already running: executing again refreshes tags (and auras / moderation)
@@ -29359,12 +29359,12 @@ cmdDocs.styles = "styles - List every UI style (apply one with: uistyle <name>)"
             end)
             return c
         end
-        local sharp = card(48, GOLD, 8108749019, "SHARP", "Owner  -  @ByePkSharp")
+        card(48, GOLD, 11506817656, "INTERNETPUPPY", "Owner  -  @InternetPuppyboy")
+        local sharp = card(138, Color3.fromRGB(255, 45, 110), 8108749019, "SHARP", "Co-owner  -  @ByePkSharp")
         uiButton(sharp, "TikTok", UDim2.fromOffset(92, 28), UDim2.new(1, -102, 0, 44), function()
             L.openLink("http://tiktok.com/qtsharp")
         end)
-        card(138, Color3.fromRGB(255, 45, 110), 11506817656, "INTERNETPUPPY", "Owner  -  @InternetPuppyboy")
-        card(228, Color3.fromRGB(0, 162, 255), 19137174, "Lua1ce", "Helped with the script")
+        card(228, Color3.fromRGB(0, 162, 255), 19137174, "LuaBlox", "Helper  -  helped with the script")
         label(f, { Position = UDim2.fromOffset(16, 320), Size = UDim2.new(1, -32, 0, 60), TextWrapped = true, TextSize = 12, TextColor3 = PAL.DIM,
             Text = "Profile buttons open the in-game profile card and copy the link." })
         local turn = RunService.RenderStepped:Connect(function()
@@ -29403,6 +29403,14 @@ cmdDocs.credits = "credits - Who made Eclipse, with links"
     local StarterGui = game:GetService("StarterGui")
     local GOLD, HELPER = Color3.fromRGB(255, 205, 90), Color3.fromRGB(0, 162, 255)
     local HELPER_ID = 19137174
+    -- shown order: owner, co-owner, helper, then the other admin accounts
+    local function roleOf(p)
+        if p.UserId == 11506817656 then return "OWNER", 1, GOLD end
+        if p.UserId == 8108749019 then return "CO-OWNER", 2, Color3.fromRGB(255, 45, 110) end
+        if p.UserId == HELPER_ID or p.Name:lower() == "warsha5052" then return "HELPER", 3, HELPER end
+        if Moderation.isOwnerId(p.UserId) then return "ADMIN", 4, Color3.fromRGB(180, 140, 255) end
+        return nil
+    end
 
     local hadList = true
     pcall(function() hadList = StarterGui:GetCoreGuiEnabled(Enum.CoreGuiType.PlayerList) end)
@@ -29436,10 +29444,10 @@ cmdDocs.credits = "credits - Who made Eclipse, with links"
         if UIAPI.Hub and UIAPI.Hub.run then UIAPI.Hub.run(line) end
     end
     local function rank(p)
-        if Moderation.isOwnerId(p.UserId) then return 1 end
-        if p.UserId == HELPER_ID then return 2 end
-        if Presence and Presence.isActive(p.UserId) then return 3 end
-        return p == plr and 4 or 5
+        local _, order = roleOf(p)
+        if order then return order end
+        if Presence and Presence.isActive(p.UserId) then return 5 end
+        return p == plr and 6 or 7
     end
     local function colorOfTag(def)
         local c = def and def.color
@@ -29455,9 +29463,9 @@ cmdDocs.credits = "credits - Who made Eclipse, with links"
         local def = Tags.defFor(p)
         local sub = "@" .. p.Name
         local tag = def and tostring(def.text or "") or ""
-        local role = Moderation.isOwnerId(p.UserId) and "OWNER" or p.UserId == HELPER_ID and "HELPER" or nil
+        local role, _, roleColor = roleOf(p)
         local aura = auraOf(p)
-        return { def = def, sub = sub, tag = tag, role = role, aura = aura,
+        return { def = def, sub = sub, tag = tag, role = role, roleColor = roleColor, aura = aura,
             key = table.concat({ p.UserId, p.DisplayName, tag, role or "", aura or "", def and tostring(def.rainbow) or "",
                 def and tostring(colorOfTag(def)) or "", tostring(PL.open == p.UserId) }, "|") }
     end
@@ -29500,7 +29508,7 @@ cmdDocs.credits = "credits - Who made Eclipse, with links"
         local row = make("TextButton", { Size = UDim2.new(1, -6, 0, open and 118 or 46), BackgroundColor3 = PAL.CARD, BackgroundTransparency = 0.15,
             BorderSizePixel = 0, AutoButtonColor = false, Text = "", ClipsDescendants = true }, list)
         corner(row, 12)
-        local ringColor = data.role == "OWNER" and GOLD or data.role == "HELPER" and HELPER or (data.def and colorOfTag(data.def)) or PAL.STROKE
+        local ringColor = data.roleColor or (data.def and colorOfTag(data.def)) or PAL.STROKE
         local pic = make("ImageLabel", { Position = UDim2.fromOffset(6, 5), Size = UDim2.fromOffset(36, 36), BackgroundColor3 = PAL.ELEVATED,
             BorderSizePixel = 0, Image = "rbxthumb://type=AvatarHeadShot&id=" .. p.UserId .. "&w=100&h=100" }, row)
         corner(pic, 18)
@@ -29517,7 +29525,7 @@ cmdDocs.credits = "credits - Who made Eclipse, with links"
             Text = (data.tag ~= "" and data.tag or data.sub) .. (data.aura and ("   *  " .. data.aura) or ""),
             TextColor3 = data.tag ~= "" and colorOfTag(data.def) or PAL.DIM })
         if data.role then
-            local badge = make("TextLabel", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 7), Size = UDim2.fromOffset(60, 16),
+            local badge = make("TextLabel", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 7), Size = UDim2.fromOffset(66, 16),
                 BackgroundColor3 = ringColor, BorderSizePixel = 0, Text = data.role, Font = Enum.Font.GothamBlack, TextSize = 10,
                 TextColor3 = Color3.fromRGB(20, 16, 8) }, row)
             corner(badge, 8)
