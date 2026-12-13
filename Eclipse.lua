@@ -38,7 +38,7 @@ do
     end
 end
 do
-local SCRIPT_BUILD = "2026.12.13-188" -- changes with every update; a newer build replaces a running older one
+local SCRIPT_BUILD = "2026.12.13-189" -- changes with every update; a newer build replaces a running older one
 if genv.EclipseActive == true then
     if genv.EclipseBuild == SCRIPT_BUILD or type(genv.EclipseShutdown) ~= "function" then
         -- same version already running: executing again refreshes tags (and auras / moderation)
@@ -24358,6 +24358,12 @@ end)()
         return Aura.defs[name]
     end
     UIAPI.VfxAura = X.auraDef
+    function UIAPI.vfxIds() -- for peer auras: every effect id in the pack index
+        if not X.index() then X.need(X.INDEX, function() end) end
+        local out = {}
+        for _, e in ipairs(X.index() or {}) do out[#out + 1] = e.id end
+        return out
+    end
 
     ------------------------------------------------------------------ skies (Luminos)
     X.LIT = { Ambient = "LightingAmbient", Brightness = "LightingBrightness", ColorShift_Bottom = "LightingBottomShift",
@@ -29383,6 +29389,152 @@ cmdDocs.styles = "styles - List every UI style (apply one with: uistyle <name>)"
     task.spawn(function()
         task.wait(4)
         if genv.EclipseActive == true then pcall(L.load) end
+    end)
+end)()
+
+-- Peer auras: every copy of the script in a server sees what the others wear, with no server and no
+-- token. Your own character's animation tracks replicate to everyone, so each worn aura plays one
+-- invisible track whose speed carries the aura's name (as a hash); other copies read those speeds.
+;(function()
+    local BASE, SPAN, LIMIT = 1000000, 1000003, 8 -- speeds BASE .. BASE+SPAN are ours (exact in a float32)
+    local sent = {}    -- aura name -> { track, animator, speed }
+    local applied = {} -- userId -> name -> polls since last seen (only auras this block put on them)
+    local byHash = {}
+    local real = plr.Character -- reanimation shows you a local clone: tracks must go on the server's character
+
+    local function hash(name)
+        local h = 0
+        for i = 1, #name do h = (h * 31 + name:byte(i)) % SPAN end
+        return h
+    end
+    local function learn()
+        for _, name in ipairs(Aura.order) do byHash[hash(name)] = name end
+        if UIAPI.vfxIds then
+            for _, id in ipairs(UIAPI.vfxIds()) do byHash[hash("vfx_" .. id)] = "vfx_" .. id end
+        end
+    end
+    local function animatorOf(char)
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        return hum and hum:FindFirstChildOfClass("Animator"), hum
+    end
+    -- an animation this game already uses (the character's own idle), so no id is assumed
+    local function carrier(char, animator)
+        local animate = char:FindFirstChild("Animate")
+        local idle = animate and animate:FindFirstChild("idle")
+        local anim = (idle and idle:FindFirstChildOfClass("Animation")) or (animate and animate:FindFirstChildWhichIsA("Animation", true))
+        if not anim then
+            local track = animator:GetPlayingAnimationTracks()[1]
+            anim = track and track.Animation
+        end
+        return anim and anim.AnimationId ~= "" and anim.AnimationId or nil
+    end
+
+    local function stop(name)
+        local s = sent[name]
+        sent[name] = nil
+        if s then pcall(function() s.track:Stop(0); s.track:Destroy() end) end
+    end
+
+    local status = "starting"
+    local function send()
+        local current = plr.Character
+        if current ~= real and (not real or not real.Parent) then real = current end
+        local animator, hum = animatorOf(real)
+        if not animator then status = "no animator on your character"; return end
+        local worn, names = {}, {}
+        for name in pairs(Aura.state[plr.UserId] or {}) do names[#names + 1] = name end
+        table.sort(names)
+        for i = 1, math.min(#names, LIMIT) do worn[names[i]] = true end
+        for name, s in pairs(sent) do
+            if not worn[name] or s.animator ~= animator or not s.track.IsPlaying or math.abs(s.track.Speed - s.speed) > 0.5 then stop(name) end
+        end
+        local count = 0
+        for name in pairs(worn) do
+            if not sent[name] then
+                local id = carrier(real, animator)
+                if not id then status = "no animation to carry the signal"; return end
+                pcall(function()
+                    local anim = Instance.new("Animation")
+                    anim.AnimationId = id
+                    local track = animator:LoadAnimation(anim)
+                    local speed = BASE + hash(name)
+                    track.Priority = Enum.AnimationPriority.Core
+                    track.Looped = true
+                    track:Play(0, 0.001, speed)
+                    sent[name] = { track = track, animator = animator, speed = speed }
+                end)
+            end
+            if sent[name] then count += 1 end
+        end
+        status = "sending " .. count .. (hum.Health <= 0 and " (your character is dead: others cannot see it)" or "")
+    end
+
+    -- the aura names another player's character is signalling
+    local function read(char)
+        local animator = animatorOf(char)
+        local out, unknown = {}, false
+        if not animator then return out end
+        for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+            local speed = track.Speed
+            if speed >= BASE - 0.5 and speed < BASE + SPAN then
+                local name = byHash[math.floor(speed - BASE + 0.5)]
+                if name then out[name] = true else unknown = true end
+            end
+        end
+        return out, unknown
+    end
+
+    local function receive()
+        local relearn = false
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= plr and p.Character then
+                local found, unknown = read(p.Character)
+                relearn = relearn or unknown
+                local mine = applied[p.UserId] or {}
+                for name in pairs(found) do
+                    local st = Aura.state[p.UserId]
+                    if mine[name] then
+                        mine[name] = 0
+                    elseif not (st and st[name]) and Aura.apply(p, name) then
+                        mine[name] = 0
+                    end
+                end
+                for name, missed in pairs(mine) do
+                    if not found[name] then
+                        if missed >= 3 then
+                            Aura.remove(p, name)
+                            mine[name] = nil
+                        else
+                            mine[name] = missed + 1
+                        end
+                    end
+                end
+                applied[p.UserId] = mine
+            end
+        end
+        if relearn then learn() end
+    end
+
+    UIAPI.peerAuras = { read = read, hash = hash, status = function() return status end, learn = learn }
+    genv.EclipsePeerAuras = UIAPI.peerAuras
+
+    table.insert(conns, Players.PlayerRemoving:Connect(function(p)
+        applied[p.UserId] = nil
+        local st = Aura.state[p.UserId]
+        if st then for name in pairs(st) do Aura.remove(p, name) end end
+    end))
+    table.insert(cleanups, function()
+        for name in pairs(sent) do stop(name) end
+        genv.EclipsePeerAuras = nil
+    end)
+    task.spawn(function()
+        learn()
+        while genv.EclipseActive == true do
+            pcall(send)
+            pcall(receive)
+            task.wait(1)
+        end
+        for name in pairs(sent) do stop(name) end
     end)
 end)()
 
